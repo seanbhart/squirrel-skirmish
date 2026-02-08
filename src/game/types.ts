@@ -21,6 +21,14 @@ export enum GamePhase {
   Victory = 'Victory',
 }
 
+// ─── AI ───
+
+export enum AIDifficulty {
+  Easy = 'Easy',
+  Medium = 'Medium',
+  Hard = 'Hard',
+}
+
 // ─── Teams & Squirrels ───
 
 export interface Team {
@@ -62,6 +70,13 @@ export enum WeaponId {
   Bazooka = 'Bazooka',
   Grenade = 'Grenade',
   Shotgun = 'Shotgun',
+  ClusterBomb = 'ClusterBomb',
+  ClusterBomblet = 'ClusterBomblet',
+  SniperRifle = 'SniperRifle',
+  Dynamite = 'Dynamite',
+  Mortar = 'Mortar',
+  Missile = 'Missile',
+  MachineGun = 'MachineGun',
 }
 
 export enum ProjectileType {
@@ -138,6 +153,20 @@ export interface InputState {
   isPowerCharging: boolean;
 }
 
+// ─── Map Types ───
+
+export enum MapType {
+  RollingMeadow = 'RollingMeadow',
+  CavernNetwork = 'CavernNetwork',
+  IslandChain = 'IslandChain',
+  Fortress = 'Fortress',
+  PillarForest = 'PillarForest',
+  FrozenTundra = 'FrozenTundra',
+  VolcanicCaldera = 'VolcanicCaldera',
+  TreetopCanopy = 'TreetopCanopy',
+  Random = 'Random',
+}
+
 // ─── Game Config ───
 
 export interface GameConfig {
@@ -159,4 +188,6 @@ export interface TeamConfig {
   color: number;
   squirrelCount: number;
   squirrelNames: string[];
+  isAI?: boolean;
+  aiDifficulty?: AIDifficulty;
 }

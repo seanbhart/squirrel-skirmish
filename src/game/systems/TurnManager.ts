@@ -1,22 +1,31 @@
 import { GamePhase } from '../types';
 import { useGameStore } from '../state/gameStore';
+import { AIController } from './AIController';
 import type { Game } from '../Game';
 
 export class TurnManager {
   private game: Game;
+  public ai: AIController;
 
   // Phase timers
   private phaseTimer = 0;
   private turnStartDelay = 1.5; // seconds to pan camera before player gets control
 
+  // Per-team squirrel rotation indices
+  private teamSquirrelIndices: number[] = [];
+
   constructor(game: Game) {
     this.game = game;
+    this.ai = new AIController(game);
   }
 
   // ─── Match start ──────────────────────────────────────────────
 
   startMatch(): void {
     const store = useGameStore.getState();
+
+    // Initialize per-team squirrel rotation indices
+    this.teamSquirrelIndices = this.game.teams.map(() => 0);
 
     // Randomize initial wind
     this.randomizeWind();
@@ -77,8 +86,14 @@ export class TurnManager {
     }
 
     if (this.phaseTimer >= this.turnStartDelay) {
-      // Enable input and transition to PlayerInput
-      this.game.input.enabled = true;
+      if (this.ai.isCurrentTeamAI()) {
+        // AI turn: keep input disabled, start AI brain
+        this.game.input.enabled = false;
+        this.ai.beginTurn();
+      } else {
+        // Human turn: enable input
+        this.game.input.enabled = true;
+      }
       this.enterPhase(GamePhase.PlayerInput);
     }
   }
@@ -86,9 +101,10 @@ export class TurnManager {
   private updatePlayerInput(dt: number): void {
     const store = useGameStore.getState();
     const ts = store.turnState;
+    const isAI = this.ai.isCurrentTeamAI();
 
     if (ts.isRetreating) {
-      // Retreat timer after firing
+      // Retreat timer after firing (shared for AI and human)
       const newRetreatTime = ts.retreatTimeRemaining - dt;
       store.setTurnState({ retreatTimeRemaining: newRetreatTime });
 
@@ -97,8 +113,21 @@ export class TurnManager {
         this.enterPhase(GamePhase.TurnTransition);
         return;
       }
+    } else if (isAI) {
+      // AI turn: drive AI state machine
+      const newTime = ts.turnTimeRemaining - dt;
+      store.setTurnState({ turnTimeRemaining: newTime });
+
+      if (newTime <= 0) {
+        // AI ran out of time (shouldn't normally happen)
+        this.enterPhase(GamePhase.ActionResolution);
+        return;
+      }
+
+      // AI update drives through Thinking → Aiming → Firing phases internally
+      this.ai.update(dt);
     } else {
-      // Normal turn timer
+      // Human turn
       const newTime = ts.turnTimeRemaining - dt;
       store.setTurnState({ turnTimeRemaining: newTime });
 
@@ -118,11 +147,21 @@ export class TurnManager {
         return;
       }
 
+      // Handle squirrel switching (Tab key) — only before firing
+      if (this.game.input.consumeSwitchSquirrel()) {
+        this.cycleSquirrel();
+      }
+
       // Handle firing
       if (this.game.input.consumeFire()) {
         const weapon = store.selectedWeapon;
+        const teamIndex = store.turnState.currentTeamIndex;
+        const ammo = store.teamAmmo[teamIndex]?.[weapon] ?? -1;
+        if (ammo === 0) return; // no ammo, can't fire
+        if (ammo > 0) store.consumeAmmo(teamIndex, weapon);
+
         const { aimAngle, powerLevel } = this.game.input.state;
-        this.game.fireWeapon(weapon, aimAngle, Math.max(0.1, powerLevel));
+        this.game.fireWeapon(weapon, aimAngle, Math.max(0.3, powerLevel));
         store.setTurnState({ hasActed: true, isRetreating: true });
         store.setTurnState({
           retreatTimeRemaining: store.config.retreatDuration,
@@ -193,7 +232,7 @@ export class TurnManager {
   private advanceTurn(): void {
     const store = useGameStore.getState();
     const teams = this.game.teams;
-    let { currentTeamIndex, currentSquirrelIndex } = store.turnState;
+    const { currentTeamIndex } = store.turnState;
 
     // Move to next team
     const teamCount = teams.length;
@@ -209,19 +248,9 @@ export class TurnManager {
       attempts++;
     }
 
-    // Advance squirrel index for the new team
-    if (nextTeamIndex === currentTeamIndex) {
-      currentSquirrelIndex = currentSquirrelIndex + 1;
-    } else {
-      // Find the new team's current squirrel index
-      const team = teams[nextTeamIndex];
-      const alive = team.squirrels.filter((s) => s.isAlive);
-      // Simple round-robin: we store per-team index in squirrelIndex
-      currentSquirrelIndex =
-        nextTeamIndex !== currentTeamIndex
-          ? (store.turnState.currentSquirrelIndex) % Math.max(1, alive.length)
-          : currentSquirrelIndex + 1;
-    }
+    // Advance squirrel index for the next team (proper per-team round-robin)
+    const idx = this.teamSquirrelIndices[nextTeamIndex] ?? 0;
+    this.teamSquirrelIndices[nextTeamIndex] = idx + 1;
 
     // Randomize wind for new turn
     this.randomizeWind();
@@ -229,7 +258,7 @@ export class TurnManager {
     // Reset turn state
     store.setTurnState({
       currentTeamIndex: nextTeamIndex,
-      currentSquirrelIndex: currentSquirrelIndex,
+      currentSquirrelIndex: this.teamSquirrelIndices[nextTeamIndex],
       turnTimeRemaining: store.config.turnDuration,
       retreatTimeRemaining: store.config.retreatDuration,
       hasActed: false,
@@ -237,6 +266,23 @@ export class TurnManager {
     });
 
     store.clearDamageLog();
+  }
+
+  /** Cycle to the next alive squirrel on the current team (Tab key). */
+  private cycleSquirrel(): void {
+    const store = useGameStore.getState();
+    const { currentTeamIndex, currentSquirrelIndex } = store.turnState;
+    const team = this.game.teams[currentTeamIndex];
+    if (!team) return;
+
+    const aliveCount = team.squirrels.filter((s) => s.isAlive).length;
+    if (aliveCount <= 1) return; // nothing to switch to
+
+    store.setTurnState({
+      currentSquirrelIndex: currentSquirrelIndex + 1,
+    });
+    // Also update the per-team tracker so advanceTurn continues from here
+    this.teamSquirrelIndices[currentTeamIndex] = currentSquirrelIndex + 1;
   }
 
   private randomizeWind(): void {

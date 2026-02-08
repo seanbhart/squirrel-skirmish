@@ -1,6 +1,6 @@
 import { Application, Container } from 'pixi.js';
-import { GameConfig, GamePhase, Team, Vec2, WeaponId } from './types';
-import { DEFAULT_CONFIG, WEAPONS } from './constants';
+import { GameConfig, GamePhase, ProjectileType, Team, TurnState, Vec2, WeaponId } from './types';
+import { DEFAULT_CONFIG, WEAPONS, SQUIRREL_HEIGHT } from './constants';
 import { TerrainManager } from './terrain/TerrainManager';
 import { PhysicsEngine } from './physics/PhysicsEngine';
 import { WindSystem } from './physics/WindSystem';
@@ -11,6 +11,10 @@ import { CameraSystem } from './systems/CameraSystem';
 import { InputManager } from './systems/InputManager';
 import { AimingSystem } from './combat/AimingSystem';
 import { DamageCalculator } from './combat/DamageCalculator';
+import { ParticleSystem } from './systems/ParticleSystem';
+import { WaterSystem } from './systems/WaterSystem';
+import { AtmosphereSystem } from './systems/AtmosphereSystem';
+import { BackgroundSystem } from './systems/BackgroundSystem';
 import { useGameStore } from './state/gameStore';
 
 export class Game {
@@ -28,6 +32,10 @@ export class Game {
   public input!: InputManager;
   public aiming!: AimingSystem;
   public damage!: DamageCalculator;
+  public particles!: ParticleSystem;
+  public water!: WaterSystem;
+  public atmosphere!: AtmosphereSystem;
+  public background!: BackgroundSystem;
 
   // Entities
   public squirrels: SquirrelEntity[] = [];
@@ -50,9 +58,15 @@ export class Game {
       height: window.innerHeight,
       backgroundColor: 0x87ceeb, // sky blue
       antialias: true,
-      resolution: window.devicePixelRatio || 1,
-      autoDensity: true,
+      // Use resolution 1 so terrain bitmap pixels = logical pixels.
+      // Avoids HiDPI scaling issues with procedural terrain textures.
+      resolution: 1,
     });
+
+    // Ensure map covers the full viewport with margin
+    this.config.mapWidth = Math.max(this.config.mapWidth, window.innerWidth + 400);
+    this.config.mapHeight = Math.max(this.config.mapHeight, window.innerHeight + 200);
+    this.config.waterLevel = this.config.mapHeight - 80;
 
     // Create containers
     this.worldContainer = new Container();
@@ -86,14 +100,40 @@ export class Game {
       this.wind,
     );
     this.aiming = new AimingSystem(this.worldContainer);
+    this.particles = new ParticleSystem(this.worldContainer);
     this.turnManager = new TurnManager(this);
 
     // Generate terrain and add to world
-    this.terrain.generateDefault();
+    const selectedMapType = useGameStore.getState().selectedMapType;
+    this.terrain.generateDefault(undefined, selectedMapType);
     this.worldContainer.addChild(this.terrain.getDisplayObject());
 
-    // Add water
-    this.terrain.addWaterToContainer(this.worldContainer);
+    // Add animated water (replaces flat terrain water rect)
+    this.water = new WaterSystem(
+      this.config.mapWidth,
+      this.config.mapHeight,
+      this.config.waterLevel,
+      this.terrain.resolvedMapType,
+    );
+    this.worldContainer.addChild(this.water.getDisplayObject());
+
+    // Add atmosphere effects (screen-space, in uiContainer)
+    this.atmosphere = new AtmosphereSystem(
+      this.app.screen.width,
+      this.app.screen.height,
+      this.terrain.resolvedMapType,
+    );
+    this.uiContainer.addChild(this.atmosphere.getDisplayObject());
+
+    // Add parallax background (inserted at index 0, behind worldContainer)
+    this.background = new BackgroundSystem(
+      this.app.stage,
+      this.config.mapWidth,
+      this.config.mapHeight,
+      this.app.screen.width,
+      this.app.screen.height,
+      this.terrain.resolvedMapType,
+    );
 
     // Handle resize
     window.addEventListener('resize', this.onResize);
@@ -106,6 +146,9 @@ export class Game {
 
     // Spawn squirrels on terrain
     this.spawnSquirrels();
+
+    // Initialize per-team ammo from weapon definitions
+    useGameStore.getState().initTeamAmmo(this.teams.length);
 
     // Start game loop
     this.running = true;
@@ -121,11 +164,22 @@ export class Game {
     const dt = (now - this.lastTime) / 1000; // delta in seconds
     this.lastTime = now;
 
+    // Cache store state once per frame to avoid repeated getState() calls
+    const storeState = useGameStore.getState();
+
     // Get active squirrel for input/camera
-    const activeSquirrel = this.getActiveSquirrel();
+    const activeSquirrel = this.getActiveSquirrel(storeState.turnState);
+    // Aim origin = body center (matches projectile fire origin)
     const activeScreenPos = activeSquirrel
-      ? this.camera.worldToScreen(activeSquirrel.position)
+      ? this.camera.worldToScreen({
+          x: activeSquirrel.position.x,
+          y: activeSquirrel.position.y - SQUIRREL_HEIGHT / 2,
+        })
       : undefined;
+
+    // Hitscan weapons fire instantly on click (no power charge)
+    const selectedWeapon = WEAPONS[storeState.selectedWeapon];
+    this.input.instantFire = selectedWeapon.projectileType === ProjectileType.Hitscan;
 
     // Update input
     this.input.update(activeScreenPos);
@@ -138,8 +192,20 @@ export class Game {
       sq.update(dt, this.terrain, this.input, sq === activeSquirrel);
     }
 
+    // Check drowning & victory after squirrel physics (covers fall damage deaths)
+    this.checkDrowning();
+    this.checkVictoryCondition();
+
     // Update projectiles
     this.projectiles.update(dt);
+
+    // Update particles
+    this.particles.update(dt);
+
+    // Update water and atmosphere
+    this.water.update(dt);
+    this.atmosphere.setWind(this.wind.getWind());
+    this.atmosphere.update(dt);
 
     // Update camera
     if (activeSquirrel) {
@@ -147,16 +213,27 @@ export class Game {
     }
     this.camera.update(dt);
 
+    // Update parallax background with camera offset
+    const camOffset = this.camera.getOffset();
+    this.background.update(dt, camOffset.x, camOffset.y);
+
     // Update aiming UI
-    if (
-      activeSquirrel &&
-      useGameStore.getState().phase === GamePhase.PlayerInput
-    ) {
-      const weapon = WEAPONS[useGameStore.getState().selectedWeapon];
+    if (activeSquirrel && storeState.phase === GamePhase.PlayerInput) {
+      const weapon = WEAPONS[storeState.selectedWeapon];
+      const aimOrigin: Vec2 = {
+        x: activeSquirrel.position.x,
+        y: activeSquirrel.position.y - SQUIRREL_HEIGHT / 2,
+      };
+
+      // Use AI aim state if available, otherwise human input
+      const aiAim = this.turnManager.ai.getAimState();
+      const aimAngle = aiAim ? aiAim.angle : this.input.state.aimAngle;
+      const aimPower = aiAim ? aiAim.power : this.input.state.powerLevel;
+
       this.aiming.update(
-        activeSquirrel.position,
-        this.input.state.aimAngle,
-        this.input.state.powerLevel,
+        aimOrigin,
+        aimAngle,
+        aimPower,
         weapon,
         this.wind.getWind(),
       );
@@ -166,9 +243,9 @@ export class Game {
     }
   };
 
-  getActiveSquirrel(): SquirrelEntity | null {
+  getActiveSquirrel(turnState?: TurnState): SquirrelEntity | null {
     const { currentTeamIndex, currentSquirrelIndex } =
-      useGameStore.getState().turnState;
+      turnState ?? useGameStore.getState().turnState;
     const team = this.teams[currentTeamIndex];
     if (!team) return null;
 
@@ -231,7 +308,11 @@ export class Game {
     if (!activeSquirrel) return;
 
     const weapon = WEAPONS[weaponId];
-    const speed = weapon.projectileSpeed * power;
+
+    // For hitscan weapons, pass a unit direction vector (not Infinity * power)
+    // to avoid Infinity/Infinity = NaN in the normalizer
+    const isHitscan = weapon.projectileSpeed === Infinity;
+    const speed = isHitscan ? 1 : weapon.projectileSpeed * power;
     const velocity: Vec2 = {
       x: Math.cos(angle) * speed,
       y: Math.sin(angle) * speed,
@@ -246,6 +327,9 @@ export class Game {
 
     // Destroy terrain
     this.terrain.carveCircle(position.x, position.y, weapon.blastRadius);
+
+    // Spawn explosion particles
+    this.particles.spawnExplosion(position, weapon.blastRadius, weaponId);
 
     // Camera shake
     this.camera.shake(weapon.blastRadius * 0.15, 300);
@@ -270,6 +354,9 @@ export class Game {
 
     // Check drowning after knockback settles
     this.checkDrowning();
+
+    // Check if a team was eliminated
+    this.checkVictoryCondition();
   }
 
   private checkDrowning(): void {
@@ -290,15 +377,40 @@ export class Game {
     return null;
   }
 
+  checkVictoryCondition(): boolean {
+    // Guard against double-triggering (e.g. cluster bomb multiple explosions)
+    if (useGameStore.getState().phase === GamePhase.Victory) return true;
+
+    const winner = this.checkVictory();
+    if (winner) {
+      const store = useGameStore.getState();
+      store.setWinningTeam(winner);
+      store.setPhase(GamePhase.Victory);
+      this.input.enabled = false;
+      return true;
+    }
+    return false;
+  }
+
   private onResize = (): void => {
     this.app.renderer.resize(window.innerWidth, window.innerHeight);
     this.camera.resize(window.innerWidth, window.innerHeight);
+    this.atmosphere?.resize(window.innerWidth, window.innerHeight);
+    this.background?.resize(window.innerWidth, window.innerHeight);
   };
 
   destroy(): void {
     this.running = false;
+    if (this.app?.ticker) {
+      this.app.ticker.remove(this.gameLoop);
+      this.app.ticker.stop();
+    }
     window.removeEventListener('resize', this.onResize);
-    this.input.destroy();
-    this.app.destroy(true);
+    this.input?.destroy();
+    this.particles?.destroy();
+    this.water?.destroy();
+    this.atmosphere?.destroy();
+    this.background?.destroy();
+    this.app?.destroy(true);
   }
 }
