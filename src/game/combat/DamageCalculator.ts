@@ -86,6 +86,37 @@ export class DamageCalculator {
   }
 
   /**
+   * Calculate direct-hit damage for hitscan weapons (shotgun, sniper).
+   * No blast radius logic -- applies full damage to the hit target.
+   */
+  calculateHitscan(
+    weapon: WeaponDefinition,
+    hitPos: Vec2,
+    target: Squirrel,
+    direction: Vec2,
+  ): DamageEvent {
+    // Knockback in the direction of fire
+    const mag = Math.sqrt(direction.x * direction.x + direction.y * direction.y);
+    const nx = mag > 0 ? direction.x / mag : 0;
+    const ny = mag > 0 ? direction.y / mag : 0;
+    const kbForce = weapon.knockbackForce;
+
+    return {
+      targetId: target.id,
+      baseDamage: weapon.baseDamage,
+      distanceFalloff: 1.0,
+      shieldingFactor: 1.0,
+      elevationModifier: 1.0,
+      directHitBonus: 1.5,
+      effectiveDamage: weapon.baseDamage * 1.5,
+      knockbackVector: {
+        x: nx * kbForce,
+        y: ny * kbForce - kbForce * 0.3,
+      },
+    };
+  }
+
+  /**
    * Raycast from explosion to target. Returns a factor between 0 (fully shielded)
    * and 1 (no terrain between).
    */

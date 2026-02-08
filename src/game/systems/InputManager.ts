@@ -20,6 +20,10 @@ export class InputManager {
 
   private powerChargeStart = 0;
   private readonly POWER_CHARGE_MS = 2500;
+  private _switchSquirrel = false;
+
+  /** When true, clicking fires immediately at full power (hitscan weapons). */
+  public instantFire = false;
 
   constructor(private canvas: HTMLCanvasElement) {
     this.bindEvents();
@@ -41,34 +45,40 @@ export class InputManager {
   private bindEvents(): void {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
-    this.canvas.addEventListener('mousemove', this.onMouseMove);
-    this.canvas.addEventListener('mousedown', this.onMouseDown);
-    this.canvas.addEventListener('mouseup', this.onMouseUp);
+    // Use pointer events — PixiJS 8's EventSystem calls preventDefault()
+    // on pointerdown which suppresses mousedown/mouseup/mousemove.
+    this.canvas.addEventListener('pointermove', this.onPointerMove);
+    this.canvas.addEventListener('pointerdown', this.onPointerDown);
+    this.canvas.addEventListener('pointerup', this.onPointerUp);
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
     this.keys.add(e.code);
+    if (e.code === 'Tab') {
+      e.preventDefault();
+      this._switchSquirrel = true;
+    }
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
   };
 
-  private onMouseMove = (e: MouseEvent): void => {
+  private onPointerMove = (e: PointerEvent): void => {
     const rect = this.canvas.getBoundingClientRect();
     this.mousePosition.x = e.clientX - rect.left;
     this.mousePosition.y = e.clientY - rect.top;
   };
 
-  private onMouseDown = (e: MouseEvent): void => {
+  private onPointerDown = (e: PointerEvent): void => {
     if (e.button === 0) {
       this.mouseDown = true;
       this.powerChargeStart = performance.now();
     }
   };
 
-  private onMouseUp = (e: MouseEvent): void => {
+  private onPointerUp = (e: PointerEvent): void => {
     if (e.button === 0) {
       this.mouseDown = false;
     }
@@ -102,12 +112,27 @@ export class InputManager {
 
     // Power charging
     if (this.mouseDown) {
-      if (!this.state.isPowerCharging) {
+      if (this.instantFire) {
+        // Hitscan weapons fire instantly at full power on click
+        this.state.fire = true;
+        this.state.powerLevel = 1;
+        this.state.isPowerCharging = false;
+        this.mouseDown = false;
+      } else if (!this.state.isPowerCharging) {
         this.state.isPowerCharging = true;
         this.powerChargeStart = performance.now();
       }
-      const elapsed = performance.now() - this.powerChargeStart;
-      this.state.powerLevel = Math.min(1, elapsed / this.POWER_CHARGE_MS);
+      if (!this.instantFire) {
+        const elapsed = performance.now() - this.powerChargeStart;
+        this.state.powerLevel = Math.min(1, elapsed / this.POWER_CHARGE_MS);
+
+        // Auto-fire when max power is reached
+        if (this.state.powerLevel >= 1.0) {
+          this.state.fire = true;
+          this.state.isPowerCharging = false;
+          this.mouseDown = false;
+        }
+      }
     } else if (this.state.isPowerCharging) {
       // Mouse released - fire event
       this.state.fire = true;
@@ -121,6 +146,14 @@ export class InputManager {
   consumeFire(): boolean {
     if (this.state.fire) {
       this.state.fire = false;
+      return true;
+    }
+    return false;
+  }
+
+  consumeSwitchSquirrel(): boolean {
+    if (this._switchSquirrel) {
+      this._switchSquirrel = false;
       return true;
     }
     return false;
@@ -150,8 +183,8 @@ export class InputManager {
   destroy(): void {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
-    this.canvas.removeEventListener('mousemove', this.onMouseMove);
-    this.canvas.removeEventListener('mousedown', this.onMouseDown);
-    this.canvas.removeEventListener('mouseup', this.onMouseUp);
+    this.canvas.removeEventListener('pointermove', this.onPointerMove);
+    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    this.canvas.removeEventListener('pointerup', this.onPointerUp);
   }
 }

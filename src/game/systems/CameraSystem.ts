@@ -25,9 +25,9 @@ export class CameraSystem {
     this.target = position;
   }
 
-  shake(intensity: number, duration: number): void {
+  shake(intensity: number, durationMs: number): void {
     this.shakeIntensity = intensity;
-    this.shakeDuration = duration;
+    this.shakeDuration = durationMs / 1000; // convert ms → seconds (dt is in seconds)
     this.shakeTimer = 0;
   }
 
@@ -46,15 +46,23 @@ export class CameraSystem {
       this.offset.y += (desiredY - this.offset.y) * this.smoothing;
     }
 
-    // Clamp to world bounds
-    this.offset.x = Math.max(
-      0,
-      Math.min(this.worldWidth - this.viewportWidth, this.offset.x),
-    );
-    this.offset.y = Math.max(
-      0,
-      Math.min(this.worldHeight - this.viewportHeight, this.offset.y),
-    );
+    // Clamp to world bounds; center if viewport exceeds world
+    if (this.worldWidth <= this.viewportWidth) {
+      this.offset.x = -(this.viewportWidth - this.worldWidth) / 2;
+    } else {
+      this.offset.x = Math.max(
+        0,
+        Math.min(this.worldWidth - this.viewportWidth, this.offset.x),
+      );
+    }
+    if (this.worldHeight <= this.viewportHeight) {
+      this.offset.y = -(this.viewportHeight - this.worldHeight) / 2;
+    } else {
+      this.offset.y = Math.max(
+        0,
+        Math.min(this.worldHeight - this.viewportHeight, this.offset.y),
+      );
+    }
 
     // Apply screen shake
     let shakeX = 0;

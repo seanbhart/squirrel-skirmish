@@ -1,6 +1,8 @@
 import { Container, Sprite, Texture, Graphics } from 'pixi.js';
 import { CollisionMask } from './CollisionMask';
-import { generateTerrain } from './TerrainGenerator';
+import { generateTerrain, isLavaMap, TerrainGenerationResult } from './TerrainGenerator';
+import { buildTerrainDecorations } from './TerrainDecorator';
+import { MapType } from '../types';
 
 /**
  * Manages the dual-layer terrain system:
@@ -14,13 +16,17 @@ export class TerrainManager {
   public readonly height: number;
   public readonly waterLevel: number;
 
+  /** The resolved map type after generation (may differ from input if Random was chosen). */
+  public resolvedMapType: MapType = MapType.RollingMeadow;
+
   private container: Container;
   private terrainSprite!: Sprite;
+  private decorationsContainer: Container | null = null;
   private collisionMask: CollisionMask;
 
-  // Canvas used to generate the visual texture
-  private visualCanvas: OffscreenCanvas;
-  private visualCtx: OffscreenCanvasRenderingContext2D;
+  // Regular HTMLCanvasElement so PixiJS Texture.from() can read it
+  private visualCanvas: HTMLCanvasElement;
+  private visualCtx: CanvasRenderingContext2D;
   private visualImageData!: ImageData;
 
   constructor(width: number, height: number, waterLevel: number) {
@@ -30,24 +36,27 @@ export class TerrainManager {
     this.container = new Container();
     this.collisionMask = new CollisionMask(width, height);
 
-    this.visualCanvas = new OffscreenCanvas(width, height);
+    this.visualCanvas = document.createElement('canvas');
+    this.visualCanvas.width = width;
+    this.visualCanvas.height = height;
     this.visualCtx = this.visualCanvas.getContext('2d', {
       willReadFrequently: true,
-    })! as OffscreenCanvasRenderingContext2D;
+    })!;
   }
 
   /**
    * Generate the default terrain using procedural generation.
    */
-  generateDefault(seed?: number): void {
-    const terrainData = generateTerrain(this.width, this.height, seed);
+  generateDefault(seed?: number, mapType?: MapType): void {
+    const result: TerrainGenerationResult = generateTerrain(this.width, this.height, seed, mapType);
+    this.resolvedMapType = result.resolvedMapType;
 
     // Set up collision mask
-    this.collisionMask.setFromData(terrainData.collisionData);
+    this.collisionMask.setFromData(result.collisionData);
 
     // Set up visual canvas
     this.visualImageData = new ImageData(
-      terrainData.visualData,
+      result.visualData,
       this.width,
       this.height,
     );
@@ -55,6 +64,14 @@ export class TerrainManager {
 
     // Create PixiJS sprite from canvas
     this.rebuildSprite();
+
+    // Build surface decorations (grass, props, rock details)
+    this.decorationsContainer = buildTerrainDecorations(
+      this.collisionMask,
+      this.resolvedMapType,
+      this.waterLevel,
+    );
+    this.container.addChild(this.decorationsContainer);
   }
 
   /**
@@ -152,21 +169,36 @@ export class TerrainManager {
 
   /**
    * Add a semi-transparent water plane to the given container.
+   * Uses lava colors for Volcanic Caldera maps.
    */
   addWaterToContainer(container: Container): void {
     const water = new Graphics();
     const waterHeight = this.height - this.waterLevel;
 
+    const useLava = isLavaMap(this.resolvedMapType);
+    const bodyColor = useLava ? 0xcc3300 : 0x2196f3;
+    const bodyAlpha = useLava ? 0.50 : 0.45;
+    const surfColor = useLava ? 0xff6600 : 0x64b5f6;
+    const surfAlpha = useLava ? 0.75 : 0.7;
+
     water
       .rect(0, this.waterLevel, this.width, waterHeight)
-      .fill({ color: 0x2196f3, alpha: 0.45 });
+      .fill({ color: bodyColor, alpha: bodyAlpha });
 
     // Add a lighter surface line
     water
       .rect(0, this.waterLevel, this.width, 3)
-      .fill({ color: 0x64b5f6, alpha: 0.7 });
+      .fill({ color: surfColor, alpha: surfAlpha });
 
     container.addChild(water);
+  }
+
+  /**
+   * Get the terrain decorations container (grass, props, rock details).
+   * Returns null if terrain hasn't been generated yet.
+   */
+  getDecorationsContainer(): Container | null {
+    return this.decorationsContainer;
   }
 
   /**
@@ -180,16 +212,14 @@ export class TerrainManager {
    * Rebuild the PixiJS sprite from the current visual canvas state.
    */
   private rebuildSprite(): void {
-    // Remove old sprite
     if (this.terrainSprite) {
-      this.container.removeChild(this.terrainSprite);
-      this.terrainSprite.destroy();
+      // Texture already exists — tell PixiJS the source canvas changed
+      this.terrainSprite.texture.source.update();
+    } else {
+      // First time — create the sprite
+      const texture = Texture.from({ resource: this.visualCanvas, alphaMode: 'premultiply-alpha-on-upload' });
+      this.terrainSprite = new Sprite(texture);
+      this.container.addChild(this.terrainSprite);
     }
-
-    // Create a texture from the offscreen canvas by converting to ImageBitmap
-    // PixiJS 8.x can create textures from various sources
-    const texture = Texture.from(this.visualCanvas as unknown as HTMLCanvasElement);
-    this.terrainSprite = new Sprite(texture);
-    this.container.addChild(this.terrainSprite);
   }
 }

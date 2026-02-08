@@ -1,11 +1,12 @@
-import { Graphics, Container } from 'pixi.js';
-import { Vec2, WeaponDefinition } from '../types';
+import { Graphics, Container, Text, TextStyle } from 'pixi.js';
+import { Vec2, WeaponDefinition, ProjectileType } from '../types';
 import { GRAVITY, SQUIRREL_HEIGHT } from '../constants';
 
 export class AimingSystem {
   private crosshair: Graphics;
   private trajectory: Graphics;
   private powerBar: Graphics;
+  private powerText: Text;
   private container: Container;
 
   private _visible = false;
@@ -13,9 +14,11 @@ export class AimingSystem {
   /** Radius of the crosshair orbit around the squirrel center. */
   private readonly CROSSHAIR_RADIUS = 50;
   /** Number of simulation steps for the trajectory preview. */
-  private readonly TRAJECTORY_STEPS = 60;
+  private readonly TRAJECTORY_STEPS = 120;
   /** Time step per trajectory simulation step. */
   private readonly TRAJECTORY_DT = 1;
+  /** Maximum length of the hitscan laser sight line. */
+  private readonly HITSCAN_RANGE = 800;
 
   constructor(worldContainer: Container) {
     this.container = worldContainer;
@@ -24,13 +27,28 @@ export class AimingSystem {
     this.trajectory = new Graphics();
     this.powerBar = new Graphics();
 
+    this.powerText = new Text({
+      text: '0%',
+      style: new TextStyle({
+        fontFamily: 'monospace',
+        fontSize: 11,
+        fontWeight: 'bold',
+        fill: 0xffffff,
+        stroke: { color: 0x000000, width: 3 },
+        align: 'center',
+      }),
+    });
+    this.powerText.anchor.set(0.5, 1);
+
     worldContainer.addChild(this.trajectory);
     worldContainer.addChild(this.crosshair);
     worldContainer.addChild(this.powerBar);
+    worldContainer.addChild(this.powerText);
 
     this.crosshair.visible = false;
     this.trajectory.visible = false;
     this.powerBar.visible = false;
+    this.powerText.visible = false;
   }
 
   get visible(): boolean {
@@ -42,6 +60,7 @@ export class AimingSystem {
     this.crosshair.visible = v;
     this.trajectory.visible = v;
     this.powerBar.visible = v;
+    this.powerText.visible = v;
   }
 
   /**
@@ -75,20 +94,25 @@ export class AimingSystem {
 
     const x = cx + Math.cos(angle) * this.CROSSHAIR_RADIUS;
     const y = cy + Math.sin(angle) * this.CROSSHAIR_RADIUS;
+    const radius = 12;
+    const lineLen = 16;
 
     // Outer ring
-    g.circle(x, y, 8);
-    g.stroke({ color: 0xff0000, width: 2 });
+    g.circle(x, y, radius);
+    g.stroke({ color: 0xffffff, width: 2.5, alpha: 0.9 });
 
     // Cross lines
-    const size = 12;
-    g.moveTo(x - size, y);
-    g.lineTo(x + size, y);
-    g.stroke({ color: 0xff0000, width: 1.5 });
+    g.moveTo(x - lineLen, y);
+    g.lineTo(x + lineLen, y);
+    g.stroke({ color: 0xffffff, width: 2, alpha: 0.9 });
 
-    g.moveTo(x, y - size);
-    g.lineTo(x, y + size);
-    g.stroke({ color: 0xff0000, width: 1.5 });
+    g.moveTo(x, y - lineLen);
+    g.lineTo(x, y + lineLen);
+    g.stroke({ color: 0xffffff, width: 2, alpha: 0.9 });
+
+    // Center dot
+    g.circle(x, y, 2.5);
+    g.fill({ color: 0xffff00, alpha: 1 });
   }
 
   // ─── Trajectory preview ───────────────────────────────────────
@@ -106,6 +130,12 @@ export class AimingSystem {
 
     if (power < 0.01) return;
 
+    // Hitscan weapons get a straight laser sight
+    if (weapon.projectileType === ProjectileType.Hitscan) {
+      this.drawHitscanLine(g, cx, cy, angle);
+      return;
+    }
+
     const speed = weapon.projectileSpeed * power;
     let vx = Math.cos(angle) * speed;
     let vy = Math.sin(angle) * speed;
@@ -114,11 +144,36 @@ export class AimingSystem {
 
     const windFactor = weapon.windAffected ? 1 : 0;
 
+    let lastX = px;
+    let lastY = py;
+
     for (let i = 0; i < this.TRAJECTORY_STEPS; i++) {
-      // Draw a dot every step
-      const alpha = 1 - i / this.TRAJECTORY_STEPS;
-      g.circle(px, py, 2);
-      g.fill({ color: 0xffffff, alpha: alpha * 0.7 });
+      const t = i / this.TRAJECTORY_STEPS;
+      // Alpha fades from 1.0 to 0.3
+      const alpha = 1.0 - t * 0.7;
+      // Color gradient: yellow (0xFFDD00) to orange-red (0xFF4400)
+      const r = 0xff;
+      const gChannel = Math.round(0xdd * (1 - t) + 0x44 * t);
+      const b = 0x00;
+      const color = (r << 16) | (gChannel << 8) | b;
+
+      // Connecting line from previous dot
+      if (i > 0) {
+        g.moveTo(lastX, lastY);
+        g.lineTo(px, py);
+        g.stroke({ color, width: 1.5, alpha: alpha * 0.6 });
+      }
+
+      // Glow behind dot
+      g.circle(px, py, 6);
+      g.fill({ color, alpha: alpha * 0.15 });
+
+      // Main dot
+      g.circle(px, py, 3);
+      g.fill({ color, alpha });
+
+      lastX = px;
+      lastY = py;
 
       // Advance simulation
       vx += wind.x * windFactor * this.TRAJECTORY_DT;
@@ -126,6 +181,41 @@ export class AimingSystem {
       px += vx * this.TRAJECTORY_DT;
       py += vy * this.TRAJECTORY_DT;
     }
+
+    // Impact X marker at last position
+    this.drawImpactMarker(g, lastX, lastY);
+  }
+
+  private drawHitscanLine(
+    g: Graphics,
+    cx: number,
+    cy: number,
+    angle: number,
+  ): void {
+    const endX = cx + Math.cos(angle) * this.HITSCAN_RANGE;
+    const endY = cy + Math.sin(angle) * this.HITSCAN_RANGE;
+
+    // Glow line
+    g.moveTo(cx, cy);
+    g.lineTo(endX, endY);
+    g.stroke({ color: 0xff3333, width: 4, alpha: 0.2 });
+
+    // Core laser line
+    g.moveTo(cx, cy);
+    g.lineTo(endX, endY);
+    g.stroke({ color: 0xff4444, width: 1.5, alpha: 0.8 });
+  }
+
+  private drawImpactMarker(g: Graphics, x: number, y: number): void {
+    const size = 6;
+    // Draw an X
+    g.moveTo(x - size, y - size);
+    g.lineTo(x + size, y + size);
+    g.stroke({ color: 0xff4400, width: 2.5, alpha: 0.8 });
+
+    g.moveTo(x + size, y - size);
+    g.lineTo(x - size, y + size);
+    g.stroke({ color: 0xff4400, width: 2.5, alpha: 0.8 });
   }
 
   // ─── Power bar ────────────────────────────────────────────────
@@ -134,14 +224,14 @@ export class AimingSystem {
     const g = this.powerBar;
     g.clear();
 
-    const barWidth = 40;
-    const barHeight = 6;
+    const barWidth = 50;
+    const barHeight = 8;
     const x = position.x - barWidth / 2;
-    const y = position.y + 8;
+    const y = position.y + 10;
 
     // Background
     g.rect(x, y, barWidth, barHeight);
-    g.fill({ color: 0x333333, alpha: 0.6 });
+    g.fill({ color: 0x222222, alpha: 0.7 });
 
     // Fill - color from green (low) through yellow to red (max)
     let fillColor: number;
@@ -153,11 +243,27 @@ export class AimingSystem {
       fillColor = 0xe74c3c;
     }
 
-    g.rect(x, y, barWidth * power, barHeight);
-    g.fill({ color: fillColor });
+    if (power > 0.01) {
+      g.rect(x, y, barWidth * power, barHeight);
+      g.fill({ color: fillColor });
+    }
+
+    // Tick marks at 25%, 50%, 75%
+    for (const pct of [0.25, 0.5, 0.75]) {
+      const tx = x + barWidth * pct;
+      g.moveTo(tx, y);
+      g.lineTo(tx, y + barHeight);
+      g.stroke({ color: 0xffffff, width: 1, alpha: 0.4 });
+    }
 
     // Border
     g.rect(x, y, barWidth, barHeight);
-    g.stroke({ color: 0xffffff, width: 1 });
+    g.stroke({ color: 0xffffff, width: 1, alpha: 0.8 });
+
+    // Power percentage text above bar
+    const pct = Math.round(power * 100);
+    this.powerText.text = `${pct}%`;
+    this.powerText.x = position.x;
+    this.powerText.y = y - 2;
   }
 }

@@ -1,9 +1,6 @@
-import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// StrictMode disabled: its double-invoke of effects is incompatible
+// with WebGL context lifecycle (PixiJS canvas, game loop, GPU resources).
+createRoot(document.getElementById('root')!).render(<App />);
